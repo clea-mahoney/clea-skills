@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
 """Scan public company job boards for roles that fit your search.
 
-Reads companies.csv (job-board API URLs) and config.json (your filters, in the job-me
-folder one level up), fetches every board, keeps matching roles, and appends new ones
-to matches.csv. Standard library only. Usage: python3 scripts/scan.py [--limit N]
+Reads companies.csv and config.json, saves new matches, and records board progress.
 """
-import csv, json, re, sys, time, datetime as dt
+import argparse
+import csv
+import datetime as dt
+import hashlib
+import json
+import re
+import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, quote
 
-HERE = Path(__file__).resolve().parent.parent  # the job-me folder: config, companies, matches
+HERE = Path(__file__).resolve().parent.parent
 CFG = json.loads((HERE / "config.json").read_text())
 MATCHES = HERE / "matches.csv"
 FIELDS = ["first_seen", "status", "company", "title", "location", "remote", "salary", "posted", "url", "platform"]
@@ -18,9 +26,21 @@ NOW = dt.datetime.now(dt.timezone.utc)
 
 
 def fetch(url):
+    parts = urlsplit(url)
+    url = urlunsplit((parts.scheme, parts.netloc, quote(parts.path, safe="/%:@"),
+                      quote(parts.query, safe="=&%:+,"), parts.fragment))
     req = Request(url, headers={"User-Agent": "Mozilla/5.0 (job-me)", "Accept": "application/json"})
-    with urlopen(req, timeout=15) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+    for attempt in range(2):
+        try:
+            with urlopen(req, timeout=12) as r:
+                return json.loads(r.read().decode("utf-8", "replace"))
+        except HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt:
+                raise
+        except (URLError, TimeoutError, ConnectionError):
+            if attempt:
+                raise
+        time.sleep(0.5)
 
 
 def parse_date(v):
@@ -65,15 +85,36 @@ def jobs_for(platform, slug, data):
     if platform == "Ashby":
         for j in data.get("jobs", []):
             comp = (j.get("compensation") or {}).get("compensationTierSummary") or ""
-            yield dict(title=j.get("title"), location=j.get("location") or "",
+            yield dict(title=j.get("title"), location="; ".join(filter(None, [j.get("location"),
+                           ((j.get("address") or {}).get("postalAddress") or {}).get("addressCountry")])),
                        remote=(j.get("workplaceType") == "Remote") if j.get("workplaceType") else bool(j.get("isRemote")),
                        salary=comp, salary_top=salary_from_text(comp),
                        posted=j.get("publishedAt"), url=j.get("jobUrl"))
+    elif platform == "Pinpoint":
+        for j in data.get("data", []):
+            loc = (j.get("location") or {}).get("name") or ""
+            salary, salary_top = "", None
+            if j.get("compensation_visible"):
+                lo, hi = j.get("compensation_minimum"), j.get("compensation_maximum")
+                if lo or hi:
+                    salary, salary_top = money(float(lo or 0), float(hi or 0), j.get("compensation_currency") or "")
+                    frequency = j.get("compensation_frequency") or ""
+                    if frequency:
+                        salary += " / " + frequency
+                    if (j.get("compensation_currency") or "").upper() != "USD" or frequency.lower() not in {
+                        "year", "yearly", "annual", "annually", "per year", "per_year",
+                    }:
+                        salary_top = None
+            yield dict(title=j.get("title"), location=loc,
+                       remote=j.get("workplace_type") == "remote" or "remote" in loc.lower(),
+                       salary=salary, salary_top=salary_top, posted=None, url=j.get("url"))
     elif platform == "Greenhouse":
         for j in data.get("jobs", []):
-            loc = (j.get("location") or {}).get("name", "")
-            yield dict(title=j.get("title"), location=loc, remote="remote" in loc.lower(),
-                       salary="", salary_top=None, posted=j.get("updated_at"), url=j.get("absolute_url"))
+            loc = (j.get("location") or {}).get("name") or ""
+            yield dict(title=j.get("title"), location=loc, remote="remote" in loc.lower() or bool(re.search(
+                           r"(?:100%|fully) remote|(?:position|role) is remote|#LI[-_ ]Remote\b",
+                           j.get("content") or "", re.I)),
+                       salary="", posted=j.get("updated_at"), url=j.get("absolute_url"))
     elif platform == "Lever":
         for j in data if isinstance(data, list) else []:
             cat = j.get("categories") or {}
@@ -95,12 +136,12 @@ def jobs_for(platform, slug, data):
         for j in data.get("jobs", []):
             loc = ", ".join(x for x in [j.get("city"), j.get("state"), j.get("country")] if x)
             yield dict(title=j.get("title"), location=loc, remote=bool(j.get("telecommuting")),
-                       salary="", salary_top=None, posted=j.get("published_on"), url=j.get("url"))
+                       salary="", posted=j.get("published_on"), url=j.get("url"))
     elif platform == "SmartRecruiters":
         for j in data.get("content", []):
             loc = j.get("location") or {}
             yield dict(title=j.get("name"), location=loc.get("fullLocation") or loc.get("city") or "",
-                       remote=bool(loc.get("remote")), salary="", salary_top=None, posted=j.get("releasedDate"),
+                       remote=bool(loc.get("remote")), salary="", posted=j.get("releasedDate"),
                        url=f"https://jobs.smartrecruiters.com/{slug}/{j.get('id')}")
     elif platform == "Recruitee":
         for j in data.get("offers", []):
@@ -110,7 +151,9 @@ def jobs_for(platform, slug, data):
                        salary=sal, salary_top=top, posted=j.get("published_at"), url=j.get("careers_url"))
     else:  # Rippling, Dover and anything else: best-effort generic reader
         items = data if isinstance(data, list) else next(
-            (v for v in data.values() if isinstance(v, list)), []) if isinstance(data, dict) else []
+            (v for v in data.values() if isinstance(v, list)), None) if isinstance(data, dict) else None
+        if items is None:
+            raise ValueError(f"{platform} response has no job list")
         for j in items:
             if not isinstance(j, dict):
                 continue
@@ -120,7 +163,7 @@ def jobs_for(platform, slug, data):
             if isinstance(loc, list):
                 loc = "; ".join(str(x.get("name", x) if isinstance(x, dict) else x) for x in loc)
             yield dict(title=j.get("title") or j.get("name"), location=str(loc),
-                       remote="remote" in str(loc).lower(), salary="", salary_top=None,
+                       remote="remote" in str(loc).lower(), salary="",
                        posted=j.get("created_at") or j.get("publishedAt"),
                        url=j.get("url") or j.get("absolute_url") or j.get("hostedUrl") or "")
 
@@ -163,46 +206,163 @@ def keep(j):
     return True
 
 
+def fetch_board(platform, url):
+    if platform != "SmartRecruiters":
+        return fetch(url)
+    parts = urlsplit(url)
+    params = dict(parse_qsl(parts.query))
+    params.update(limit="100", offset="0")
+    jobs, total, page_signatures = [], None, set()
+    while total is None or len(jobs) < total:
+        params["offset"] = str(len(jobs))
+        page_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
+        page = fetch(page_url)
+        if not isinstance(page, dict) or not isinstance(page.get("content"), list) or "totalFound" not in page:
+            raise ValueError("SmartRecruiters response missing content or totalFound")
+        total = int(page["totalFound"])
+        batch = page["content"]
+        if not batch and len(jobs) < total:
+            raise ValueError("SmartRecruiters returned an incomplete page")
+        signature = tuple(str(job.get("id", "")) for job in batch)
+        if batch and signature in page_signatures:
+            raise ValueError("SmartRecruiters repeated a page")
+        page_signatures.add(signature)
+        jobs.extend(batch)
+    return {"content": jobs}
+
+
 def scan_one(row):
     if any(x in (row["company"] + row["slug"]).lower() for x in CFG.get("company_exclude", [])):
-        return row, [], None
+        return row, [], "excluded by company filter"
     try:
-        data = fetch(row["api_url"])
+        url = row["api_url"]
+        if row["platform"] == "Greenhouse" and "content=" not in url:
+            url += ("&" if "?" in url else "?") + "content=true"
+        data = fetch_board(row["platform"], url)
+        expected_fields = {"Pinpoint": "data", "Ashby": "jobs", "Greenhouse": "jobs",
+                           "Workable": "jobs", "Recruitee": "offers", "SmartRecruiters": "content"}
+        field = expected_fields.get(row["platform"])
+        if field and (not isinstance(data, dict) or not isinstance(data.get(field), list)):
+            raise ValueError(f"{row['platform']} response has no {field} list")
+        if row["platform"] in ("Lever", "Breezy") and not isinstance(data, list):
+            raise ValueError(f"{row['platform']} response is not a list")
         return row, [j for j in jobs_for(row["platform"], row["slug"], data) if keep(j)], None
     except Exception as e:
-        return row, [], type(e).__name__
+        return row, [], f"{type(e).__name__}: {str(e)[:180]}"
+
+
+def board_key(row):
+    return row["platform"].lower() + ":" + row["slug"].lower()
 
 
 def main():
-    limit = int(sys.argv[sys.argv.index("--limit") + 1]) if "--limit" in sys.argv else None
-    rows = list(csv.DictReader(open(HERE / "companies.csv")))[:limit]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--limit", type=int, help="Scan at most this many unique boards")
+    parser.add_argument("--resume", action="store_true", help="Resume the last saved scan")
+    retries = parser.add_mutually_exclusive_group()
+    retries.add_argument("--retry-transient", action="store_true", help="Retry temporary failures")
+    retries.add_argument("--retry-failed", action="store_true", help="Retry all failed boards")
+    args = parser.parse_args()
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be zero or greater")
+    if (args.retry_transient or args.retry_failed) and not args.resume:
+        parser.error("retry flags require --resume")
+
+    boards = {}
+    with (HERE / "companies.csv").open(newline="") as company_file:
+        for row in csv.DictReader(company_file):
+            boards.setdefault(board_key(row), row)
+    rows = list(boards.values())[:args.limit]
     seen = set()
     if MATCHES.exists():
-        for r in csv.DictReader(open(MATCHES)):
-            seen |= {r["url"], (r["company"].lower(), r["title"].strip().lower())}
-    new, errors, start = [], 0, time.time()
-    with ThreadPoolExecutor(max_workers=32) as pool:
-        for i, fut in enumerate(as_completed(pool.submit(scan_one, r) for r in rows), 1):
-            row, jobs, err = fut.result()
-            errors += bool(err)
-            for j in jobs:
-                key = (row["company"].lower(), (j["title"] or "").strip().lower())
-                if j["url"] and j["url"] not in seen and key not in seen:
-                    seen |= {j["url"], key}
-                    p = parse_date(j.get("posted"))
-                    new.append(dict(first_seen=NOW.date().isoformat(), status="new", company=row["company"],
-                                    title=j["title"].strip(), location=j["location"], remote="yes" if j["remote"] else "",
-                                    salary=j["salary"], posted=p.date().isoformat() if p else "",
-                                    url=j["url"], platform=row["platform"]))
-            if i % 1000 == 0:
-                print(f"  {i}/{len(rows)} boards checked, {len(new)} new matches so far", flush=True)
-    write_header = not MATCHES.exists()
-    with open(MATCHES, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=FIELDS)
+        with MATCHES.open(newline="") as matches_file:
+            for r in csv.DictReader(matches_file):
+                seen |= {r["url"], (r["company"].lower(), r["title"].strip().lower(), r["location"].strip().lower())}
+    fingerprint = hashlib.sha256(json.dumps({"boards": rows, "filters": CFG}, sort_keys=True).encode()).hexdigest()
+    completed_keys, errors, excluded, previous_new, retry_history = set(), [], 0, 0, []
+    report_path = HERE / "last_scan_report.json"
+    if args.resume:
+        if not report_path.exists():
+            raise SystemExit("No saved scan to resume")
+        prior = json.loads(report_path.read_text())
+        if prior["source_fingerprint"] != fingerprint:
+            raise SystemExit("Board list, scan limit or filters changed; start a fresh scan or restore the original inputs")
+        completed_keys = set(prior["completed_keys"])
+        errors = prior["errors"]
+        retry_history = prior["retry_history"]
+        excluded = prior["excluded"]
+        previous_new = prior["new_matches"]
+        if args.retry_failed or args.retry_transient:
+            retry = [
+                item for item in errors
+                if args.retry_failed or not re.search(r"HTTP Error (400|401|403|404|410):", item["error"])
+            ]
+            if retry:
+                retry_history.append({"started_at": dt.datetime.now(dt.timezone.utc).isoformat(), "errors": retry})
+                retry_keys = {item["board_key"] for item in retry}
+                completed_keys -= retry_keys
+                errors = [item for item in errors if item["board_key"] not in retry_keys]
+    pending = [row for row in rows if board_key(row) not in completed_keys]
+    new, start = [], time.time()
+
+    def save_report(completed, finished, interrupted=False):
+        report = {"status": (("complete_with_failures" if errors else "complete") if finished
+                             else ("interrupted" if interrupted else "in_progress")),
+                  "limit": args.limit, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                  "source_fingerprint": fingerprint, "completed_keys": sorted(completed_keys),
+                  "boards_planned": len(rows), "boards_completed": completed,
+                  "planned_by_platform": dict(Counter(row['platform'] for row in rows)),
+                  "completed_by_platform": dict(Counter(key.split(':', 1)[0] for key in completed_keys)),
+                  "successful": completed - len(errors) - excluded, "excluded": excluded,
+                  "failed": len(errors), "failed_by_platform": dict(Counter(e["platform"] for e in errors)),
+                  "errors": errors, "retry_history": retry_history,
+                  "new_matches": previous_new + len(new), "elapsed_seconds": round(time.time() - start)}
+        tmp = report_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(report, indent=2) + "\n")
+        tmp.replace(report_path)
+
+    save_report(len(completed_keys), False)
+    write_header = not MATCHES.exists() or MATCHES.stat().st_size == 0
+    with open(MATCHES, "a", newline="") as matches, ExitStack() as stack:
+        pools = {platform: stack.enter_context(ThreadPoolExecutor(max_workers=4))
+                 for platform in {row['platform'] for row in pending}}
+        writer = csv.DictWriter(matches, fieldnames=FIELDS)
         if write_header:
-            w.writeheader()
-        w.writerows(sorted(new, key=lambda r: r["posted"], reverse=True))
-    print(f"Done in {time.time() - start:.0f}s: {len(rows)} boards, {errors} unreachable, {len(new)} new matches -> matches.csv")
+            writer.writeheader()
+            matches.flush()
+        futures = [pools[r['platform']].submit(scan_one, r) for r in pending]
+        try:
+            for i, fut in enumerate(as_completed(futures), 1):
+                row, jobs, err = fut.result()
+                for j in jobs:
+                    key = (row["company"].lower(), (j["title"] or "").strip().lower(), (j["location"] or "").strip().lower())
+                    if j["url"] and j["url"] not in seen and key not in seen:
+                        seen |= {j["url"], key}
+                        p = parse_date(j.get("posted"))
+                        new.append(dict(first_seen=NOW.date().isoformat(), status="new", company=row["company"],
+                                        title=j["title"].strip(), location=j["location"], remote="yes" if j["remote"] else "",
+                                        salary=j["salary"], posted=p.date().isoformat() if p else "",
+                                        url=j["url"], platform=row["platform"]))
+                        writer.writerow(new[-1])
+                        matches.flush()
+                if err == "excluded by company filter":
+                    excluded += 1
+                elif err:
+                    errors.append({"board_key": board_key(row), "platform": row["platform"],
+                                   "company": row["company"], "url": row["api_url"], "error": err})
+                completed_keys.add(board_key(row))
+                if i % 25 == 0 or i == len(pending):
+                    save_report(len(completed_keys), False)
+                if i % 100 == 0 or i == len(pending):
+                    print(f"  {len(completed_keys)}/{len(rows)} boards checked, {len(errors)} failed, {previous_new + len(new)} new matches saved", flush=True)
+        except KeyboardInterrupt:
+            for future in futures:
+                future.cancel()
+            save_report(len(completed_keys), False, interrupted=True)
+            print("Scan interrupted; saved progress. Resume with --resume.", flush=True)
+            return
+    save_report(len(completed_keys), True)
+    print(f"Done in {time.time() - start:.0f}s: {len(rows)} boards, {len(errors)} failed, {len(new)} new matches -> matches.csv")
     for r in sorted(new, key=lambda r: r["posted"], reverse=True)[:40]:
         print(f"- {r['title']} | {r['company']} | {r['location'] or '-'} | {r['salary'] or 'salary n/a'} | {r['url']}")
 

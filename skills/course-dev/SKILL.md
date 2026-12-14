@@ -7,6 +7,8 @@ description: "Drafts and builds a customer education course from an approved out
 
 ## Customize before you use it
 
+Install [lesson-eval](https://github.com/clea-mahoney/clea-skills/tree/main/skills/lesson-eval) separately before drafting. Course-dev uses it to check each lesson.
+
 Fill these in once. The skill reads them on every run.
 
 - Company: `[COMPANY]`

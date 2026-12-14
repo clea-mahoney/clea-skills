@@ -4,6 +4,8 @@ Turn an approved course outline into lesson drafts and an LMS course ready for r
 
 **[Download the skill (.zip)](https://github.com/clea-mahoney/clea-skills/raw/main/downloads/course-dev.zip)** · [Read the skill instructions](SKILL.md)
 
+Install [lesson-eval](../lesson-eval/) alongside course-dev so it can check each draft.
+
 ## What course-dev needs
 
 Before using course-dev, prepare and approve an outline with:
