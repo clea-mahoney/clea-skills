@@ -2,9 +2,9 @@ const DEFAULTS = {
   title: 'A peek into Clea\'s brain',
   intro: '<p>Clea is a learning experience designer. At her last job she built Claude skills for customer education and taught herself Claude Code.</p><p>She was recently laid off. Since then she\'s been building things for fun and sharing them with the L&amp;D community, including at the Learning Rejects Conference.</p><p>This walkthrough covers two of her skills: what didn\'t work at first, and what she changed. Along the way you\'ll mark up a sample lesson draft, sort what lesson-eval found, and match problems to their fixes.</p>',
   source: 'Vibe coded in Mighty Studio with Claude Code, October 2026.',
-  coverImage: 'https://clea-mahoney.github.io/clea-skills/walkthrough/cover.png?v=2',
+  coverImage: 'https://clea-mahoney.github.io/clea-skills/docs/walkthrough/cover.png?v=2',
   coverAlt: 'Start the walkthrough: Clea peeking over a card from the sort game.',
-  coverImageMobile: 'https://clea-mahoney.github.io/clea-skills/walkthrough/cover-mobile.png?v=2',
+  coverImageMobile: 'https://clea-mahoney.github.io/clea-skills/docs/walkthrough/cover-mobile.png?v=2',
   draftHeading: 'Read the draft',
   draftIntro: 'Lesson-eval is a Claude skill Clea built to check a lesson draft before a person reviews it. In September it ran 15 checks. This is a draft it checked, for a made-up product called Flowstack. Tap any sentence you\'d change to see what lesson-eval said about it.',
   draftHits: [
