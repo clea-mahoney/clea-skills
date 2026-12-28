@@ -1,5 +1,5 @@
 {
-  "_note": "Your filters for scripts/scan.py. Matching is case-insensitive substring on the job title and location. Starter preset for L&D, training, instructional design and customer education. Edit the lists to fit your search.",
+  "_note": "Starter filters for scripts/scan.py (Tier 2). Matching is case-insensitive substring on job title and location. Set up for L&D, customer education, and AI enablement by default; edit during onboarding to fit your search.",
   "title_include": [
     "learning and development",
     "learning & development",
@@ -10,31 +10,33 @@
     "learning operations",
     "learning program",
     "learning manager",
+    "learning architect",
     "training manager",
     "training program",
     "training lead",
     "customer education",
     "customer training",
     "customer learning",
+    "product education",
+    "product training",
     "education manager",
     "education lead",
     "head of education",
     "academy",
     "curriculum",
+    "ai enablement",
+    "ai adoption",
     "enablement"
   ],
   "title_exclude": [
     "intern",
     "coordinator",
-    "associate instructional",
     "teacher",
     "tutor",
     "k-12",
     "student",
     "professor",
     "faculty",
-    "higher education",
-    "continuing education",
     "sales",
     "sales enablement",
     "sales trainer",
@@ -43,27 +45,23 @@
     "go-to-market",
     "graphic designer",
     "video editor",
-    "developer",
-    "engineer",
+    "software engineer",
+    "cloud engineer",
     "nurse",
     "clinical",
     "physician",
     "driver",
-    "security",
-    "fraud",
-    "risk ",
-    "freelance",
-    "bilingual",
-    "spanish",
-    "french",
-    "german",
-    "japanese",
-    "korean",
-    "mandarin"
+    "data annotator",
+    "annotation",
+    "model trainer"
   ],
-  "salary_min_usd": 100000,
+  "salary_min_usd": 0,
   "max_age_days": 30,
   "remote_ok": true,
+  "eligible_countries": [
+    "US"
+  ],
+  "_eligible_countries_note": "Countries or regions where you can work remotely, e.g. ['US'], ['CA'], ['UK'], ['US', 'CA'], or ['any'].",
   "hybrid_locations": [],
   "non_us_markers": [
     "united kingdom",
@@ -99,14 +97,29 @@
   ],
   "company_exclude": [],
   "board": {
-    "_note": "How build_board.py sorts open roles into tiers. Rows whose status starts with 'skip' are always hidden. A status starting with 'apply' goes to the top tier.",
-    "apply_status_prefix": "apply",
+    "_note": "How build_board.py maps statuses. Hidden prefixes are excluded; open and closed prefixes appear in their own filters instead of discovery recommendations.",
+    "hidden_prefixes": [
+      "skip"
+    ],
+    "apply_prefixes": [
+      "apply"
+    ],
+    "open_prefixes": [
+      "applied",
+      "interviewing"
+    ],
+    "closed_prefixes": [
+      "closed",
+      "declined",
+      "withdrawn"
+    ],
     "strong_terms": [
       "instructional design",
       "learning experience",
       "customer education",
       "customer training",
       "learning operations",
+      "ai enablement",
       "academy"
     ]
   },

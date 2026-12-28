@@ -169,41 +169,104 @@ def jobs_for(platform, slug, data):
 
 
 US_STATE = re.compile(r",\s*(A[LKZR]|C[AOT]|D[EC]|FL|GA|HI|I[DLNA]|K[SY]|LA|M[EDAINSOT]|N[EVHJMYCD]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[TA]|W[AVIY])\b")
+CA_PROVINCE = re.compile(r",\s*(ON|BC|QC|AB|MB|SK|NS|NB|NL|PE|NT|YT|NU)\b")
 NEUTRAL = re.compile(r"^[\s\-/,()|]*(remote|anywhere|fully remote|distributed|virtual|work from home|wfh|hybrid)?[\s\-/,()|]*$", re.I)
 
+REGION_PATTERNS = {
+    "US": re.compile(r"\bunited states\b|\bu\.?s\.?a?\b|\bnorth america\b|\bamericas\b", re.I),
+    "CA": re.compile(r"\bcanada\b|\bcanadian\b|\btoronto\b|\bvancouver\b|\bmontreal\b|\bottawa\b|\bcalgary\b|\bedmonton\b|\bwinnipeg\b|\bhalifax\b|\bontario\b|\bbritish columbia\b|\bquebec\b|\balberta\b|\bnorth america\b|\bamericas\b", re.I),
+    "UK": re.compile(r"\bunited kingdom\b|\bu\.?k\.?\b|\bengland\b|\bscotland\b|\bwales\b|\blondon\b|\bmanchester\b|\bedinburgh\b|\bbristol\b|\bemea\b", re.I),
+    "EU": re.compile(r"\beurope\b|\beu\b|\bemea\b|\bgermany\b|\bberlin\b|\bfrance\b|\bparis\b|\bspain\b|\bnetherlands\b|\bamsterdam\b|\bireland\b|\bdublin\b|\bpoland\b|\bportugal\b|\bsweden\b|\bitaly\b", re.I),
+    "AU": re.compile(r"\baustralia\b|\bsydney\b|\bmelbourne\b|\bbrisbane\b|\bapac\b", re.I),
+}
 
-def us_ok(raw):
-    """Remote role open to someone in the US: names the US, a US state, or no country at all."""
-    low = " " + raw.lower() + " "
-    if re.search(r"united states|\bu\.?s\.?a?\b|north america|americas", low) or US_STATE.search(raw):
+COUNTRY_ALIASES = {
+    "us": "US", "usa": "US", "united states": "US",
+    "ca": "CA", "canada": "CA",
+    "uk": "UK", "united kingdom": "UK", "gb": "UK",
+    "eu": "EU", "europe": "EU",
+    "au": "AU", "australia": "AU",
+    "any": "ANY", "global": "ANY", "worldwide": "ANY",
+}
+
+
+def _matches_region(code, raw):
+    if code == "US":
+        return bool(REGION_PATTERNS["US"].search(raw) or US_STATE.search(raw))
+    if code == "CA":
+        return bool(REGION_PATTERNS["CA"].search(raw) or CA_PROVINCE.search(raw))
+    pat = REGION_PATTERNS.get(code)
+    if pat:
+        return bool(pat.search(raw))
+    return bool(re.search(r"\b" + re.escape(code.lower()) + r"\b", raw.lower()))
+
+
+def region_ok(raw, cfg=None):
+    """Remote role open to at least one configured eligible country (defaults to US)."""
+    cfg = CFG if cfg is None else cfg
+    eligible_raw = cfg.get("eligible_countries", ["US"])
+    eligible = [COUNTRY_ALIASES.get(str(c).strip().lower(), str(c).strip().upper()) for c in eligible_raw if str(c).strip()]
+    if not eligible:
+        eligible = ["US"]
+    if "ANY" in eligible:
         return True
-    if any(m in low for m in CFG["non_us_markers"]):
+    if any(_matches_region(code, raw) for code in eligible):
+        return True
+    low = " " + raw.lower() + " "
+    for other in REGION_PATTERNS:
+        if other not in eligible and _matches_region(other, raw):
+            return False
+    if "US" in eligible and any(m in low for m in cfg.get("non_us_markers", [])):
         return False
     return bool(NEUTRAL.match(raw))
 
 
-def keep(j):
+def us_ok(raw):
+    """Backwards-compatible US remote check."""
+    return region_ok(raw, {**CFG, "eligible_countries": ["US"]})
+
+
+def keep(j, cfg=None):
+    cfg = CFG if cfg is None else cfg
     t = (j.get("title") or "").lower()
-    if not t or not any(k in t for k in CFG["title_include"]):
+    if not t or not any(k in t for k in cfg["title_include"]):
         return False
-    if any(k in t for k in CFG["title_exclude"]):
+    if any(k in t for k in cfg["title_exclude"]):
         return False
     raw = j.get("location") or ""
     loc = " " + raw.lower()
-    if any(c in loc for c in CFG.get("location_exclude", [])):
+    if any(c in loc for c in cfg.get("location_exclude", [])):
         return False
-    near = any(h in loc for h in CFG["hybrid_locations"])
-    remote = CFG["remote_ok"] and (j.get("remote") or "remote" in loc)
+    near = any(h in loc for h in cfg["hybrid_locations"])
+    remote = cfg["remote_ok"] and (j.get("remote") or "remote" in loc)
     if not (remote or near):
         return False
-    if remote and not near and not us_ok(raw):
+    if remote and not near and not region_ok(raw, cfg):
         return False
-    if j.get("salary_top") and j["salary_top"] < CFG["salary_min_usd"]:
+    if cfg.get("salary_min_usd") and j.get("salary_top") and j["salary_top"] < cfg["salary_min_usd"]:
         return False
     posted = parse_date(j.get("posted"))
-    if posted and (NOW - posted).days > CFG["max_age_days"]:
+    if posted and (NOW - posted).days > cfg["max_age_days"]:
         return False
     return True
+
+
+def select_shortlist_rows(matches_path=MATCHES, report_path=None):
+    """Return only undecided ('new') rows appended during the latest scan run."""
+    matches_path = Path(matches_path)
+    report_path = Path(report_path) if report_path else matches_path.parent / "last_scan_report.json"
+    if not matches_path.exists() or not report_path.exists():
+        return []
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    new_urls = set(report.get("new_match_urls", []))
+    if not new_urls:
+        return []
+    out = []
+    with matches_path.open(newline="", encoding="utf-8") as handle:
+        for r in csv.DictReader(handle):
+            if r.get("url") in new_urls and (r.get("status") or "").strip().lower() == "new":
+                out.append(r)
+    return out
 
 
 def fetch_board(platform, url):
@@ -279,7 +342,7 @@ def main():
             for r in csv.DictReader(matches_file):
                 seen |= {r["url"], (r["company"].lower(), r["title"].strip().lower(), r["location"].strip().lower())}
     fingerprint = hashlib.sha256(json.dumps({"boards": rows, "filters": CFG}, sort_keys=True).encode()).hexdigest()
-    completed_keys, errors, excluded, previous_new, retry_history = set(), [], 0, 0, []
+    completed_keys, errors, excluded, previous_new, previous_new_urls, retry_history = set(), [], 0, 0, [], []
     report_path = HERE / "last_scan_report.json"
     if args.resume:
         if not report_path.exists():
@@ -292,6 +355,7 @@ def main():
         retry_history = prior["retry_history"]
         excluded = prior["excluded"]
         previous_new = prior["new_matches"]
+        previous_new_urls = list(prior.get("new_match_urls", []))
         if args.retry_failed or args.retry_transient:
             retry = [
                 item for item in errors
@@ -316,7 +380,9 @@ def main():
                   "successful": completed - len(errors) - excluded, "excluded": excluded,
                   "failed": len(errors), "failed_by_platform": dict(Counter(e["platform"] for e in errors)),
                   "errors": errors, "retry_history": retry_history,
-                  "new_matches": previous_new + len(new), "elapsed_seconds": round(time.time() - start)}
+                  "new_matches": previous_new + len(new),
+                  "new_match_urls": previous_new_urls + [r["url"] for r in new],
+                  "elapsed_seconds": round(time.time() - start)}
         tmp = report_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(report, indent=2) + "\n")
         tmp.replace(report_path)
